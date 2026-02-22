@@ -3,10 +3,6 @@ import os
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 os.environ["XLA_PYTHON_CLIENT_ALLOCATOR"] = "platform"
 
-import sys
-
-sys.path.append("/mnt/home/amedvedeva/ceph/scripts/latent_glm")
-
 import jax
 import numpy as np
 import jax.numpy as jnp
@@ -18,7 +14,7 @@ from time import perf_counter
 from poisson_point_process.basis import GenLaguerreEval, gp_basis, ChebyshevInterpolation
 from poisson_point_process import simulate
 
-import lglm_models as lglm
+from lglm import lglm_models as lglm
 
 jax.config.update("jax_enable_x64", True)
 os.environ["JAX_PLATFORM_NAME"] = "gpu"

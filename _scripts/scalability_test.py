@@ -16,7 +16,7 @@ import argparse
 from poisson_point_process.basis import GenLaguerreEval
 from poisson_point_process import simulate
 
-import lglm_models as lglm
+from lglm import lglm_models as lglm
 
 jax.config.update("jax_enable_x64", True)
 os.environ["JAX_PLATFORM_NAME"] = "gpu"
