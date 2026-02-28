@@ -100,7 +100,7 @@ filters_true = np.einsum("ikj,tk->ijt", w_true.transpose(0,2,1), kernels)
 n_batches = np.ceil(n_bins_tot / 12000)
 print(f"n batches: {n_batches}")
 tt0 = perf_counter()
-with jax.default_device(gpu):
+with jax.default_device(cpu):
     rates_glm = np.zeros((n_bins_tot, N))
     rates_lat = np.zeros((n_bins_tot, N))
 
