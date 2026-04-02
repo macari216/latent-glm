@@ -175,11 +175,13 @@ class JointLatentGLM:
 
         # add window indices
         y = self.add_latent_chunking(y)
-        shifted_spikes_array, padding = utils.reshape_for_vmap(y, self.scan_size)
-        out, _ = scan_vmap(shifted_spikes_array)
-        sub, _ = scan_vmap(padding[None, :])
+        reshaped_spikes_array, padding_val, padding_len = utils.reshape_input_for_scan(y, self.scan_size)
+        out, _ = scan_vmap(reshaped_spikes_array)  # shape (n_scans,)
 
-        return jnp.sum(out) - jnp.sum(sub)
+        # compute padding contribution separately to subtract it
+        padding_contrib = scan_fn(jnp.array(0.), padding_val)[0] * padding_len
+
+        return jnp.sum(out) - padding_contrib
 
     def compute_MC_est(self, X, y, M, params):
         w, b, C, z = params
@@ -208,11 +210,13 @@ class JointLatentGLM:
         scan_vmap = jax.vmap(lambda idxs: jax.lax.scan(scan_fn, jnp.array(0), idxs), in_axes=0)
 
         y = self.add_latent_chunking(y)
-        shifted_spikes_array, padding = utils.reshape_for_vmap(y, self.scan_size)
-        out, _ = scan_vmap(shifted_spikes_array)
-        sub, _ = scan_vmap(padding[None, :])
+        reshaped_spikes_array, padding_val, padding_len = utils.reshape_input_for_scan(y, self.scan_size)
+        out, _ = scan_vmap(reshaped_spikes_array)  # shape (n_scans,)
 
-        return (self.T / M) * (jnp.sum(out) - jnp.sum(sub))
+        # compute padding contribution separately to subtract it
+        padding_contrib = scan_fn(jnp.array(0.), padding_val)[0] * padding_len
+
+        return (self.T / M) * (jnp.sum(out) - padding_contrib)
 
     def nll(self, X, y, params, random_key):
 
@@ -369,7 +373,7 @@ class JointLatentGLM:
         bin_times = jnp.linspace(start + bin_size, end, int(duration / bin_size)) - bin_size / 2
         bin_idx = jnp.searchsorted(X[0], bin_times, "right")
         time_series = self.add_latent_chunking(jnp.vstack((bin_times, bin_idx)))
-        bin_array, _ = utils.reshape_for_vmap(time_series, scan_size)
+        bin_array, _, _ = utils.reshape_input_for_scan(time_series, scan_size)
         _, out = scan_vmap(bin_array)
         return out.reshape(-1, n_target).squeeze()[:bin_times.size]
 
@@ -635,11 +639,13 @@ class ELBOLatentGLM(JointLatentGLM):
         scan_vmap = jax.vmap(lambda idxs: jax.lax.scan(scan_fn, jnp.array(0), idxs), in_axes=0)
 
         y = self.add_latent_chunking(y)
-        shifted_spikes_array, padding = utils.reshape_for_vmap(y, self.scan_size)
-        out, _ = scan_vmap(shifted_spikes_array)
-        sub, _ = scan_vmap(padding[None, :])
+        reshaped_spikes_array, padding_val, padding_len = utils.reshape_input_for_scan(y, self.scan_size)
+        out, _ = scan_vmap(reshaped_spikes_array)  # shape (n_scans,)
 
-        return (self.T / M) * (jnp.sum(out) - jnp.sum(sub))
+        # compute padding contribution separately to subtract it
+        padding_contrib = scan_fn(jnp.array(0.), padding_val)[0] * padding_len
+
+        return (self.T / M) * (jnp.sum(out) - padding_contrib)
 
     def compute_KL_divergence(self, mu_z, log_sigma_z):
         kl_elementwise = (
