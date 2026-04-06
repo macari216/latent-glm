@@ -8,6 +8,7 @@ import jax.numpy as jnp
 from functools import partial
 from poisson_point_process import utils
 from poisson_point_process._regularizer_builder_PP import instantiate_regularizer
+from poisson_point_process.regularizer_PP import Regularizer, GroupLasso
 from poisson_point_process.optax_optimistix_solvers import OptimistixOptaxStochasticAdamRoP, OptimistixOptaxStochasticProximalAdamRoP
 
 
@@ -264,9 +265,17 @@ class JointLatentGLM:
 
         if reg_kwargs is None:
             reg_kwargs = {}
-        regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
 
-        if self.regularizer in ["Lasso", "GroupLasso"]:
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, Regularizer):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
+
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
             self.solver = OptimistixOptaxStochasticProximalAdamRoP(
                 self.compute_loss,
                 regularizer=regularizer,
@@ -306,9 +315,17 @@ class JointLatentGLM:
 
         if reg_kwargs is None:
             reg_kwargs = {}
-        regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
 
-        if self.regularizer in ["Lasso", "GroupLasso"]:
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, Regularizer):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
+
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
             self.solver = OptimistixOptaxStochasticProximalAdamRoP(
                 self.compute_loss,
                 regularizer=regularizer,
@@ -327,7 +344,7 @@ class JointLatentGLM:
         init_params = self._params_add_key(init_params)
         self.solver.init_state(init_params, X, y)
 
-        params, state, aux = self.solver.run(init_params, X, y)
+        params, state = self.solver.run(init_params, X, y)
 
         self._set_final_params(params[:-1])
         self.solver_state_ = state
@@ -439,9 +456,16 @@ class AlternatingLatentGLM(JointLatentGLM):
 
         if reg_kwargs is None:
             reg_kwargs = {}
-        regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, Regularizer):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
 
-        if self.regularizer in ["Lasso", "GroupLasso"]:
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
             self.solver_m = OptimistixOptaxStochasticProximalAdamRoP(
                 lambda p, X, y, pf: self.compute_loss_alternating(p, X, y, pf, model=True),
                 regularizer=regularizer,
@@ -506,9 +530,16 @@ class AlternatingLatentGLM(JointLatentGLM):
 
         if reg_kwargs is None:
             reg_kwargs = {}
-        regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, Regularizer):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
 
-        if self.regularizer in ["Lasso", "GroupLasso"]:
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
             self.solver_m = OptimistixOptaxStochasticProximalAdamRoP(
                 lambda p, X, y, pf: self.compute_loss_alternating(p, X, y, pf, model=True),
                 regularizer=regularizer,
@@ -541,8 +572,8 @@ class AlternatingLatentGLM(JointLatentGLM):
         self.loss_m = np.zeros(n_steps)
         self.loss_z = np.zeros(n_steps)
         for step in range(n_steps):
-            params_m, opt_state_m, aux = self.solver_m.update(params_m, opt_state_m, X, y, params_z)
-            params_z, opt_state_z, aux = self.solver_z.update(params_z, opt_state_z, X, y, params_m)
+            params_m, opt_state_m = self.solver_m.update(params_m, opt_state_m, X, y, params_z)
+            params_z, opt_state_z = self.solver_z.update(params_z, opt_state_z, X, y, params_m)
 
             self.loss_m[step] = opt_state_m.f
             self.loss_z[step] = opt_state_z.f
@@ -584,7 +615,7 @@ class ELBOLatentGLM(JointLatentGLM):
             regularizer=regularizer,
             regularizer_strength=regularizer_strength,
             random_key=random_key,
-            inverse_link_function=inverse_link_function,
+            inverse_link_function=jnp.exp,
             scan_size=scan_size,
             n_latent_windows=n_latent_windows,
             solver_kwargs=solver_kwargs,
