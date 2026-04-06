@@ -8,6 +8,7 @@ import jax.numpy as jnp
 from functools import partial
 from poisson_point_process import utils
 from poisson_point_process._regularizer_builder_PP import instantiate_regularizer
+from poisson_point_process.regularizer_PP import Regularizer, GroupLasso
 from poisson_point_process.optax_optimistix_solvers import OptimistixOptaxStochasticAdamRoP, OptimistixOptaxStochasticProximalAdamRoP
 
 
@@ -51,6 +52,7 @@ class JointLatentGLM:
             random_key: ArrayLike = jax.random.PRNGKey(0),
             inverse_link_function: Optional[Callable] = jnp.exp,
             scan_size: Optional[int] = 1,
+            n_latent_windows: int = 1,
             solver_kwargs: dict = None,
     ):
         self.regularizer = regularizer
@@ -69,10 +71,12 @@ class JointLatentGLM:
         self.T = None
         self.max_window = None
         self.M_grid = None
+        self.lat_window_length = None
 
         self.inverse_link_function = inverse_link_function
         self.recording_time = recording_time
         self.history_window = history_window
+        self.n_latent_windows = n_latent_windows
         self.basis_fn_phi = glm_basis
         self.basis_fn_nu = latent_basis
         self.basis_fn_eta=fourier_basis
@@ -83,6 +87,15 @@ class JointLatentGLM:
         self.intercept_ = params[1]
         self.loadings_ = params[2]
         self.latents_ = params[3]
+
+    def set_lat_window_length(self):
+        return self.recording_time.tot_length() / self.n_latent_windows
+
+    def add_latent_chunking(self, time_series):
+        window_ids = jnp.floor((time_series[0] - self.recording_time.start) / self.lat_window_length).astype(int)
+        window_ids = jnp.clip(window_ids, 0, self.n_latent_windows - 1)
+
+        return jnp.vstack((time_series, window_ids))  # (4, S)
 
     def build_sampling_grid(self):
         dt = self.recording_time.tot_length() / self.M_samples
@@ -102,11 +115,27 @@ class JointLatentGLM:
 
         return mc_spikes
 
-    def lambda_tilde_latent(self, t, C, z):
-        nu_t = self.basis_fn_nu(z, t)
+    def lambda_tilde_latent_window(self, t, w_id, C, z):
+        """
+        Evaluate the latent given z weights for the current window
+        :param t: evaluation time, float
+        :param w_id: latent chunk, int
+        :param C: (L,)
+        :param z: (L, W, P)
+        :return: (N, L)
+        """
+        t_shifted = t - self.recording_time.start - w_id * self.lat_window_length
+        z_window = z[:, w_id]
+        nu_t = self.basis_fn_nu(z_window, t_shifted)
         lam_tilde = nu_t @ C.T
 
         return lam_tilde
+
+    # def lambda_tilde_latent(self, t, C, z):
+    #     nu_t = self.basis_fn_nu(z, t)
+    #     lam_tilde = nu_t @ C.T
+    #
+    #     return lam_tilde
 
     def lambda_tilde_glm(self, dts, w, b):
         # w = jnp.zeros_like(w)
@@ -118,55 +147,77 @@ class JointLatentGLM:
         w, b, C, z = params
         # assumes all-to-all
         w = w.reshape(w.shape[1], -1, w.shape[1])
+        z = z.reshape(z.shape[0], self.n_latent_windows, -1)
 
         # body of the scan function
         def scan_fn(lam_s, i):
             spk_in_window = utils.slice_array(
-                X, i[-1].astype(int), self.max_window
+                X, i[-2].astype(int), self.max_window
             )
             dts = spk_in_window[0] - i[0]
-            lam_tilde_glm = self.lambda_tilde_glm(dts, w[spk_in_window[1].astype(int), :, i[1].astype(int), None],
-                                             b[i[1].astype(int)])
+            lam_tilde_glm = self.lambda_tilde_glm(
+                dts,
+                w[spk_in_window[1].astype(int), :, i[1].astype(int), None],
+                b[i[1].astype(int)]
+            )
 
-            lam_tilde_lat = self.lambda_tilde_latent(jnp.atleast_1d(i[0]), C[i[1].astype(int)], z)
+            # lam_tilde_lat = self.lambda_tilde_latent(jnp.atleast_1d(i[0]), C[i[1].astype(int)], z)
+            lam_tilde_lat = self.lambda_tilde_latent_window(
+                jnp.atleast_1d(i[0]),
+                i[-1].astype(int),
+                C[i[1].astype(int)],
+                z
+            )
             lam_s += jnp.log(self.inverse_link_function(lam_tilde_glm + lam_tilde_lat)).sum()
 
             return lam_s, None
 
         scan_vmap = jax.vmap(lambda idxs: jax.lax.scan(scan_fn, jnp.array(0), idxs), in_axes=0)
 
-        shifted_spikes_array, padding = utils.reshape_for_vmap(y, self.scan_size)
-        out, _ = scan_vmap(shifted_spikes_array)
-        sub, _ = scan_vmap(padding[None, :])
+        # add window indices
+        y = self.add_latent_chunking(y)
+        reshaped_spikes_array, padding_val, padding_len = utils.reshape_input_for_scan(y, self.scan_size)
+        out, _ = scan_vmap(reshaped_spikes_array)  # shape (n_scans,)
 
-        return jnp.sum(out) - jnp.sum(sub)
+        # compute padding contribution separately to subtract it
+        padding_contrib = scan_fn(jnp.array(0.), padding_val)[0] * padding_len
+
+        return jnp.sum(out) - padding_contrib
 
     def compute_MC_est(self, X, y, M, params):
         w, b, C, z = params
         w = w.reshape(w.shape[1], -1, w.shape[1])
+        z = z.reshape(z.shape[0], self.n_latent_windows, -1)
 
         def scan_fn(lam_s, i):
             spk_in_window = utils.slice_array(
-                X, i[-1].astype(int), self.max_window
+                X, i[-2].astype(int), self.max_window
             )
             dts = spk_in_window[0] - i[0]
             lam_tilde_glm = self.lambda_tilde_glm(dts, w[spk_in_window[1].astype(int)], b)
 
-            lam_tilde_lat = self.lambda_tilde_latent(jnp.atleast_1d(i[0]), C, z)
+            # lam_tilde_lat = self.lambda_tilde_latent(jnp.atleast_1d(i[0]), C, z)
+            lam_tilde_lat = self.lambda_tilde_latent_window(
+                jnp.atleast_1d(i[0]),
+                i[-1].astype(int),
+                C,
+                z
+            )
 
-            lam_s += self.inverse_link_function(lam_tilde_glm + lam_tilde_lat).sum(0)
+            lam_s += self.inverse_link_function(lam_tilde_glm + lam_tilde_lat).sum()
 
             return lam_s, None
 
-        n_target = C.shape[0]
+        scan_vmap = jax.vmap(lambda idxs: jax.lax.scan(scan_fn, jnp.array(0), idxs), in_axes=0)
 
-        scan_vmap = jax.vmap(lambda idxs: jax.lax.scan(scan_fn, jnp.zeros(n_target), idxs), in_axes=0)
+        y = self.add_latent_chunking(y)
+        reshaped_spikes_array, padding_val, padding_len = utils.reshape_input_for_scan(y, self.scan_size)
+        out, _ = scan_vmap(reshaped_spikes_array)  # shape (n_scans,)
 
-        shifted_spikes_array, padding = utils.reshape_for_vmap(y, self.scan_size)
-        out, _ = scan_vmap(shifted_spikes_array)
-        sub, _ = scan_vmap(padding[None, :])
+        # compute padding contribution separately to subtract it
+        padding_contrib = scan_fn(jnp.array(0.), padding_val)[0] * padding_len
 
-        return (self.T / M) * (jnp.sum(out) - jnp.sum(sub))
+        return (self.T / M) * (jnp.sum(out) - padding_contrib)
 
     def nll(self, X, y, params, random_key):
 
@@ -205,6 +256,8 @@ class JointLatentGLM:
             self.T = self.recording_time.tot_length()
         if self.M_grid is None:
             self.M_grid = self.build_sampling_grid()
+        if self.lat_window_length is None:
+            self.lat_window_length = self.set_lat_window_length()
 
     def init_solver(self, X, y, init_params, reg_kwargs:Optional[dict] = None):
         self._initialize_data_params(X, y)
@@ -212,9 +265,17 @@ class JointLatentGLM:
 
         if reg_kwargs is None:
             reg_kwargs = {}
-        regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
 
-        if self.regularizer in ["Lasso", "GroupLasso"]:
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, Regularizer):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
+
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
             self.solver = OptimistixOptaxStochasticProximalAdamRoP(
                 self.compute_loss,
                 regularizer=regularizer,
@@ -254,9 +315,17 @@ class JointLatentGLM:
 
         if reg_kwargs is None:
             reg_kwargs = {}
-        regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
 
-        if self.regularizer in ["Lasso", "GroupLasso"]:
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, Regularizer):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
+
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
             self.solver = OptimistixOptaxStochasticProximalAdamRoP(
                 self.compute_loss,
                 regularizer=regularizer,
@@ -294,11 +363,11 @@ class JointLatentGLM:
 
         def int_f_scan(carry, t):
             spk_in_window = utils.slice_array(
-                X, t[-1].astype(int), self.max_window
+                X, t[-2].astype(int), self.max_window
             )
             dts = spk_in_window[0] - t[0]
 
-            lat_rate = self.lambda_tilde_latent(jnp.atleast_1d(t[0]), C, z)
+            lat_rate = self.lambda_tilde_latent_window(jnp.atleast_1d(t[0]), t[-1].astype(int), C, z)
             glm_rate = self.lambda_tilde_glm(dts, w[spk_in_window[1].astype(int)], b)
 
             pred_rate = self.inverse_link_function(lat_rate + glm_rate).sum(0)
@@ -314,12 +383,14 @@ class JointLatentGLM:
 
         w, b, C, z = params
         w = w.reshape(w.shape[1], -1, w.shape[1])
+        z = z.reshape(z.shape[0], self.n_latent_windows, -1)
         n_target = w.shape[-1]
         X = utils.adjust_indices_and_spike_times(X, self.history_window, self.max_window)
 
         bin_times = jnp.linspace(start + bin_size, end, int(duration / bin_size)) - bin_size / 2
         bin_idx = jnp.searchsorted(X[0], bin_times, "right")
-        bin_array, _ = utils.reshape_for_vmap(jnp.vstack((bin_times, bin_idx)), scan_size)
+        time_series = self.add_latent_chunking(jnp.vstack((bin_times, bin_idx)))
+        bin_array, _, _ = utils.reshape_input_for_scan(time_series, scan_size)
         _, out = scan_vmap(bin_array)
         return out.reshape(-1, n_target).squeeze()[:bin_times.size]
 
@@ -385,9 +456,16 @@ class AlternatingLatentGLM(JointLatentGLM):
 
         if reg_kwargs is None:
             reg_kwargs = {}
-        regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, Regularizer):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
 
-        if self.regularizer in ["Lasso", "GroupLasso"]:
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
             self.solver_m = OptimistixOptaxStochasticProximalAdamRoP(
                 lambda p, X, y, pf: self.compute_loss_alternating(p, X, y, pf, model=True),
                 regularizer=regularizer,
@@ -452,9 +530,16 @@ class AlternatingLatentGLM(JointLatentGLM):
 
         if reg_kwargs is None:
             reg_kwargs = {}
-        regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, Regularizer):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
 
-        if self.regularizer in ["Lasso", "GroupLasso"]:
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
             self.solver_m = OptimistixOptaxStochasticProximalAdamRoP(
                 lambda p, X, y, pf: self.compute_loss_alternating(p, X, y, pf, model=True),
                 regularizer=regularizer,
@@ -516,6 +601,7 @@ class ELBOLatentGLM(JointLatentGLM):
             random_key: ArrayLike = jax.random.PRNGKey(0),
             inverse_link_function: Optional[Callable] = jnp.exp,
             scan_size: Optional[int] = 1,
+            n_latent_windows: int = 1,
             solver_kwargs: dict = None,
     ):
 
@@ -529,8 +615,9 @@ class ELBOLatentGLM(JointLatentGLM):
             regularizer=regularizer,
             regularizer_strength=regularizer_strength,
             random_key=random_key,
-            inverse_link_function=inverse_link_function,
+            inverse_link_function=jnp.exp,
             scan_size=scan_size,
+            n_latent_windows=n_latent_windows,
             solver_kwargs=solver_kwargs,
         )
 
@@ -547,38 +634,49 @@ class ELBOLatentGLM(JointLatentGLM):
     def compute_MC_est(self, X, y, M, params):
         w, b, C, z, log_sigma = params
         w = w.reshape(w.shape[1], -1, w.shape[1])
+        z = z.reshape(z.shape[0], self.n_latent_windows, -1)
+        log_sigma = log_sigma.reshape( log_sigma.shape[0], self.n_latent_windows, -1)
 
-        def compute_var_correction(t):
-            eta_t = self.basis_fn_eta(t)
+        def compute_var_correction(t, w_id):
+            t_shifted = t - self.recording_time.start - w_id * self.lat_window_length
+            log_sigma_window = log_sigma[:, w_id]
+            eta_t = self.basis_fn_eta(t_shifted)
 
-            latent_var = eta_t ** 2 @ jnp.exp(log_sigma).T  # [T, P] @ [P, L] = [T, L]
+            latent_var = eta_t ** 2 @ jnp.exp(log_sigma_window).T  # [T, P] @ [P, L] = [T, L]
             var_correction = latent_var @ (C ** 2).T  # [T, L] @ [L, N] = [T, N]
 
             return 0.5 * var_correction
 
         def scan_fn(lam_s, i):
             spk_in_window = utils.slice_array(
-                X, i[-1].astype(int), self.max_window
+                X, i[-2].astype(int), self.max_window
             )
             dts = spk_in_window[0] - i[0]
             lam_tilde_glm = self.lambda_tilde_glm(dts, w[spk_in_window[1].astype(int)], b)
 
-            lam_tilde_lat = self.lambda_tilde_latent(jnp.atleast_1d(i[0]), C, z)
-            var_corr_term = compute_var_correction(jnp.atleast_1d(i[0]))
+            # lam_tilde_lat = self.lambda_tilde_latent(jnp.atleast_1d(i[0]), C, z)
+            lam_tilde_lat = self.lambda_tilde_latent_window(
+                jnp.atleast_1d(i[0]),
+                i[-1].astype(int),
+                C,
+                z
+            )
+            var_corr_term = compute_var_correction(jnp.atleast_1d(i[0]), i[-1].astype(int))
 
-            lam_s += self.inverse_link_function(lam_tilde_glm + lam_tilde_lat + var_corr_term).sum(0)
+            lam_s += self.inverse_link_function(lam_tilde_glm + lam_tilde_lat + var_corr_term).sum()
 
             return lam_s, None
 
-        n_target = C.shape[0]
+        scan_vmap = jax.vmap(lambda idxs: jax.lax.scan(scan_fn, jnp.array(0), idxs), in_axes=0)
 
-        scan_vmap = jax.vmap(lambda idxs: jax.lax.scan(scan_fn, jnp.zeros(n_target), idxs), in_axes=0)
+        y = self.add_latent_chunking(y)
+        reshaped_spikes_array, padding_val, padding_len = utils.reshape_input_for_scan(y, self.scan_size)
+        out, _ = scan_vmap(reshaped_spikes_array)  # shape (n_scans,)
 
-        shifted_spikes_array, padding = utils.reshape_for_vmap(y, self.scan_size)
-        out, _ = scan_vmap(shifted_spikes_array)
-        sub, _ = scan_vmap(padding[None, :])
+        # compute padding contribution separately to subtract it
+        padding_contrib = scan_fn(jnp.array(0.), padding_val)[0] * padding_len
 
-        return (self.T / M) * (jnp.sum(out) - jnp.sum(sub))
+        return (self.T / M) * (jnp.sum(out) - padding_contrib)
 
     def compute_KL_divergence(self, mu_z, log_sigma_z):
         kl_elementwise = (
