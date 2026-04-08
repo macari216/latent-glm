@@ -42,13 +42,15 @@ class JointLatentGLM:
     def __init__(
             self,
             recording_time: Any,
+            n_basis_funcs: int,
             M_samples: int,
             history_window: float,
             glm_basis: Callable,
             latent_basis: Callable,
             fourier_basis: Callable,
-            regularizer: str = "UnRegularized",
+            regularizer: Union[str, Regularizer] = "UnRegularized",
             regularizer_strength: Optional[float] = None,
+            regularizer_strength_C: Optional[float] = None,
             random_key: ArrayLike = jax.random.PRNGKey(0),
             inverse_link_function: Optional[Callable] = jnp.exp,
             scan_size: Optional[int] = 1,
@@ -57,8 +59,10 @@ class JointLatentGLM:
     ):
         self.regularizer = regularizer
         self.regularizer_strength = regularizer_strength
+        self.regularizer_strength_C = regularizer_strength_C
         self.solver_kwargs = solver_kwargs
         self.solver = None
+        self.solver_test = None
         self.intercept_ = None
         self.coef_ = None
         self.loadings_ = None
@@ -73,6 +77,7 @@ class JointLatentGLM:
         self.M_grid = None
         self.lat_window_length = None
 
+        self.n_basis_funcs = n_basis_funcs
         self.inverse_link_function = inverse_link_function
         self.recording_time = recording_time
         self.history_window = history_window
@@ -87,6 +92,20 @@ class JointLatentGLM:
         self.intercept_ = params[1]
         self.loadings_ = params[2]
         self.latents_ = params[3]
+
+    def _check_is_fit(self):
+        """Ensure the instance has been fitted."""
+        if self.coef_ is None:
+            raise ValueError(
+                "This GLM instance is not fitted yet. Call 'fit' with appropriate arguments."
+            )
+
+    def l2_penalty(self, loadings: jnp.ndarray, intercept: jnp.ndarray) -> jnp.ndarray:
+        return (
+                0.5
+                * jnp.sum(self.regularizer_strength_C * jnp.power(loadings, 2))
+                / intercept.shape[0]
+        )
 
     def set_lat_window_length(self):
         return self.recording_time.tot_length() / self.n_latent_windows
@@ -146,7 +165,7 @@ class JointLatentGLM:
     def compute_summed_ll(self, X, y, params):
         w, b, C, z = params
         # assumes all-to-all
-        w = w.reshape(w.shape[1], -1, w.shape[1])
+        w = w.reshape(-1, self.n_basis_funcs, w.shape[1])
         z = z.reshape(z.shape[0], self.n_latent_windows, -1)
 
         # body of the scan function
@@ -186,7 +205,7 @@ class JointLatentGLM:
 
     def compute_MC_est(self, X, y, M, params):
         w, b, C, z = params
-        w = w.reshape(w.shape[1], -1, w.shape[1])
+        w = w.reshape(-1, self.n_basis_funcs, w.shape[1])
         z = z.reshape(z.shape[0], self.n_latent_windows, -1)
 
         def scan_fn(lam_s, i):
@@ -238,6 +257,21 @@ class JointLatentGLM:
         new_key, _ = jax.random.split(key)
 
         neg_ll = self.nll(X, y, params, new_key)
+
+        # ridge penalty on loadings
+        if self.regularizer_strength_C is not None:
+            l2_C = self.l2_penalty(params[2], params[1])
+            neg_ll = neg_ll + l2_C
+
+        return neg_ll
+
+    def compute_loss_test(self, params_with_key, X, y, params_fixed):
+        params = params_with_key[:-1]
+        key = params_with_key[-1].astype(jnp.uint32)
+
+        new_key, _ = jax.random.split(key)
+
+        neg_ll = self.nll(X, y, params_fixed+params, new_key)
 
         return neg_ll
 
@@ -350,6 +384,30 @@ class JointLatentGLM:
         self.solver_state_ = state
 
         return self
+
+    def run_test_solver(self, X, y, init_params_lat):
+        self._check_is_fit()
+
+        params_m = (self.coef_, self.intercept_, self.loadings_)
+        params_z_test = init_params_lat
+
+        self._initialize_data_params(X, y)
+        X, y = utils.adjust_indices_and_spike_times(X, self.history_window, self.max_window, y)
+
+        self.solver_test = OptimistixOptaxStochasticAdamRoP(
+            lambda p, X, y, pf: self.compute_loss_test(p, X, y, pf),
+            regularizer=instantiate_regularizer("UnRegularized"),
+            regularizer_strength=None,
+            **self.solver_kwargs,
+        )
+
+        params_z_test = self._params_add_key(params_z_test)
+
+        self.solver_test.init_state(params_z_test, X, y, params_m)
+        params_z_test, opt_state_z = self.solver_test.run(params_z_test, X, y, params_m)
+
+
+        return params_z_test[:-1], opt_state_z
 
     def predict(
             self,
