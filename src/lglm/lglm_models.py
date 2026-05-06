@@ -5,12 +5,14 @@ import jax
 import numpy as np
 import jax.numpy as jnp
 
+from efgp_jax.efgp_jax.kernels import SE
+from efgp_jax.efgp_jax.basis_eval import make_basis, apply_basis_nufft
+
 from functools import partial
 from poisson_point_process import utils
 from poisson_point_process._regularizer_builder_PP import instantiate_regularizer
 from poisson_point_process.regularizer_PP import Regularizer, GroupLasso
-from poisson_point_process.optax_optimistix_solvers import OptimistixOptaxStochasticAdamRoP, OptimistixOptaxStochasticProximalAdamRoP
-
+from poisson_point_process.solver.optax_optimistix_solvers import OptimistixOptaxStochasticAdamRoP, OptimistixOptaxStochasticProximalAdamRoP
 
 # the simplest version for now
 
@@ -258,6 +260,9 @@ class JointLatentGLM:
 
         neg_ll = self.nll(X, y, params, new_key)
 
+        n_spikes = y.shape[1]
+        neg_ll = neg_ll / n_spikes
+
         # ridge penalty on loadings
         if self.regularizer_strength_C is not None:
             l2_C = self.l2_penalty(params[2], params[1])
@@ -302,7 +307,7 @@ class JointLatentGLM:
 
         if isinstance(self.regularizer, str):
             regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
-        elif isinstance(self.regularizer, Regularizer):
+        elif isinstance(self.regularizer, GroupLasso):
             regularizer = self.regularizer
         else:
             raise TypeError(
@@ -352,7 +357,7 @@ class JointLatentGLM:
 
         if isinstance(self.regularizer, str):
             regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
-        elif isinstance(self.regularizer, Regularizer):
+        elif isinstance(self.regularizer, GroupLasso):
             regularizer = self.regularizer
         else:
             raise TypeError(
@@ -457,6 +462,7 @@ class AlternatingLatentGLM(JointLatentGLM):
     def __init__(
             self,
             recording_time: Any,
+            n_basis_funcs: int,
             M_samples: int,
             history_window: float,
             glm_basis: Callable,
@@ -471,6 +477,7 @@ class AlternatingLatentGLM(JointLatentGLM):
     ):
 
         super().__init__(
+            n_basis_funcs=n_basis_funcs,
             recording_time=recording_time,
             M_samples=M_samples,
             history_window=history_window,
@@ -516,7 +523,7 @@ class AlternatingLatentGLM(JointLatentGLM):
             reg_kwargs = {}
         if isinstance(self.regularizer, str):
             regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
-        elif isinstance(self.regularizer, Regularizer):
+        elif isinstance(self.regularizer, GroupLasso):
             regularizer = self.regularizer
         else:
             raise TypeError(
@@ -590,7 +597,7 @@ class AlternatingLatentGLM(JointLatentGLM):
             reg_kwargs = {}
         if isinstance(self.regularizer, str):
             regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
-        elif isinstance(self.regularizer, Regularizer):
+        elif isinstance(self.regularizer, GroupLasso):
             regularizer = self.regularizer
         else:
             raise TypeError(
@@ -648,6 +655,7 @@ class ELBOLatentGLM(JointLatentGLM):
     def __init__(
             self,
             recording_time: Any,
+            n_basis_funcs: int,
             M_samples: int,
             history_window: float,
             glm_basis: Callable,
@@ -656,8 +664,8 @@ class ELBOLatentGLM(JointLatentGLM):
             prior_params: Tuple[ArrayLike, ArrayLike],
             regularizer: str = "UnRegularized",
             regularizer_strength: Optional[float] = None,
+            regularizer_strength_C: Optional[float] = None,
             random_key: ArrayLike = jax.random.PRNGKey(0),
-            inverse_link_function: Optional[Callable] = jnp.exp,
             scan_size: Optional[int] = 1,
             n_latent_windows: int = 1,
             solver_kwargs: dict = None,
@@ -665,6 +673,7 @@ class ELBOLatentGLM(JointLatentGLM):
 
         super().__init__(
             recording_time=recording_time,
+            n_basis_funcs=n_basis_funcs,
             M_samples=M_samples,
             history_window=history_window,
             glm_basis=glm_basis,
@@ -672,6 +681,7 @@ class ELBOLatentGLM(JointLatentGLM):
             fourier_basis=fourier_basis,
             regularizer=regularizer,
             regularizer_strength=regularizer_strength,
+            regularizer_strength_C=regularizer_strength_C,
             random_key=random_key,
             inverse_link_function=jnp.exp,
             scan_size=scan_size,

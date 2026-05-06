@@ -14,11 +14,11 @@ import pickle
 
 import pynapple as nap
 
-from poisson_point_process.basis import GenLaguerreEval, GenLaguerreInt, GenLaguerreProdIntegral, RaisedCosineLogEval, ChebyshevInterpolation, gp_basis
-from poisson_point_process.poisson_process_obs_model import MonteCarloApproximation, PolynomialApproximation
-from poisson_point_process.poisson_process_glm import ContinuousMC, PopulationContinuousMC, PopulationContinuousPA
+from poisson_point_process.basis import GenLaguerreEval, GenLaguerreInt, RaisedCosineLogEval
+from poisson_point_process.poisson_process_obs_model import MonteCarloApproximation
+from poisson_point_process.poisson_process_glm import ContinuousMC, PopulationContinuousMC
 
-from sklearn.metrics import roc_curve, auc, precision_recall_curve, average_precision_score, f1_score
+from sklearn.metrics import roc_curve, auc, precision_recall_curve, average_precision_score
 
 import sys
 sys.path.append("/mnt/home/amedvedeva/ceph/scripts/latent_glm")
@@ -35,39 +35,6 @@ parser.add_argument("-r", "--RandomSeed", help="Provide random seed")
 args = parser.parse_args()
 seed = int(args.RandomSeed)
 
-def rsn_w(key, p=0.15, frac_exc=0.8, m=0., v=1., self_m=0.1, self_v=0.0005, n=100, bf=10):
-    n_conx = int(n * n * p)
-    n_exc = int(n * frac_exc)  # number of excitatory neurons
-
-    key, subkey1, subkey2, subkey3, subkey4 = jax.random.split(key, 5)
-
-    # Random connectivity (off-diagonal only)
-    off_diag_indices = jnp.array([i * n + j for i in range(n) for j in range(n) if i != j])
-    indices = jax.random.choice(subkey1, off_diag_indices, (n_conx,), replace=False)
-    row_idx = indices // n  # presynaptic neurons
-    col_idx = indices % n  # postsynaptic neurons
-
-    # Generate absolute weight values
-    weights = jnp.abs(jax.random.normal(subkey2, (n_conx, bf)) * jnp.sqrt(v) + m)
-
-    # Create neuron type mask: True for excitatory, False for inhibitory
-    neuron_types = jnp.arange(n) < n_exc
-
-    # Apply Dale's law: sign determined by presynaptic neuron type
-    is_excitatory = neuron_types[row_idx]  # check type of source neuron
-    weights = jnp.where(is_excitatory[:, None], weights, -weights)
-
-    # Initialize W with zeros
-    W = jnp.zeros((n, n, bf))
-    W = W.at[row_idx, col_idx].set(weights)
-
-    # Self-coupling: ALWAYS strongly negative (post-spike filters)
-    # These represent refractoriness/adaptation, not Dale's law
-    self_coupling = -jnp.abs(jax.random.normal(subkey4, (n, bf)) * jnp.sqrt(self_v) + self_m)
-    W = W.at[jnp.arange(n), jnp.arange(n)].set(self_coupling)
-
-    return W
-
 
 def compute_roc_curve(true_conn, filters):
     abs_argmax = np.argmax(np.abs(filters), axis=1)
@@ -77,24 +44,16 @@ def compute_roc_curve(true_conn, filters):
     roc_auc = auc(fpr, tpr)
     ap = average_precision_score(true_conn, scores)
 
-    precision, recall, _ = precision_recall_curve(true_conn.ravel(), scores.ravel())
+    precision, recall, thresholds = precision_recall_curve(true_conn.ravel(), scores.ravel())
     pr_auc = auc(recall, precision)
-    print(f"pr auc: {pr_auc}")
 
-    # f1s = []
-    # for t in roc_thresh:
-    #     preds = (scores >= t).astype(int)
-    #     f1s.append(f1_score(true_conn, preds))
-    # best_t = roc_thresh[np.argmax(f1s)]
-    # pred_conn = (scores >= best_t).astype(int)
-    pred_conn = []
+    return fpr, tpr, roc_auc, precision, recall, pr_auc
 
-    return fpr, tpr, roc_auc, ap, pr_auc
-
-def preprocess_spikes(spikes, n_neurons):
-    spikes_n = jnp.array([spikes[n].shape[0] for n in range(n_neurons)])
+def preprocess_spikes(spikes, n_list):
+    n_neurons = len(n_list)
+    spikes_n = jnp.array([spikes[n].shape[0] for n in n_list])
     spike_ids = jnp.repeat(jnp.arange(n_neurons), spikes_n)
-    spike_times = jnp.concatenate([spikes.data[n].t for n in range(n_neurons)])
+    spike_times = jnp.concatenate([spikes.data[n].t for n in n_list])
     sorted_indices = jnp.argsort(spike_times)
     spike_times = spike_times[sorted_indices]
     spike_ids = spike_ids[sorted_indices]
@@ -103,169 +62,128 @@ def preprocess_spikes(spikes, n_neurons):
 
     return X_spikes, y_spikes
 
-def model_fit_lat(X_train, y_train, true_conn, reg_str, stepsize=0.1, maxiter=1000, tol=0.5, scan_size=1,
-                  init_params=None):
-    n_neurons = true_conn.shape[0]
-    mean_rates = jnp.unique(X_train[1], return_counts=True)[1] / recording_time.tot_length()
-
+def lat_model_fit(X, y, ss, sampled_conn, reg_str,
+                  maxiter=500, stepsize=0.5, tol=1e-5, scan_size=50):
+    # WITH LATNET
     prior_params = (
-        jnp.zeros((L, P)),
-        np.tile(decay, L).reshape(L, P),  # jnp.ones((L, P)),
+        jnp.zeros((L, P_tot)),
+        # jnp.tile(decay, (L, n_chunks)),
+        jnp.ones((L, P_tot)),
     )
 
     var_params_init = (
-        jnp.array(np.random.normal(0, 0.001, (L, P))),  # mu_z
-        jnp.ones((L, P)) * -2,  # log_sigma_z
+        jnp.array(np.random.normal(0, 0.001, (L, P_tot))),  # mu_z
+        jnp.ones((L, P_tot)) * -0.1,  # log_sigma_z
     )
 
-    # C0 = init_C(X_spikes, n_neurons, L, 0.05)
-    model_params_init = (
-        jnp.zeros((n_neurons * n_basis_funcs, n_neurons)),
-        jnp.log(mean_rates),
-        jnp.array(np.random.normal(0, 0.001, (n_neurons, L))),
+    lat_params_init = (
+        jnp.array(np.random.normal(0, 0.001, (L, P_tot))),  # z
     )
+
+    model_params_init = (
+        jnp.zeros((ss * n_basis_funcs, ss)),
+        phi_inverse(mean_rates_ss),
+        jnp.array(np.random.normal(0, 0.001, (ss, L))),
+    )
+
     params_init_vi = model_params_init + var_params_init
+    params_init = model_params_init + lat_params_init
+    mask = np.kron(np.eye(ss), np.ones(n_basis_funcs))
 
     model_lat = lglm.ELBOLatentGLM(
         prior_params=prior_params,
+        # inverse_link_function=phi,
+        n_basis_funcs=n_basis_funcs,
         recording_time=recording_time,
-        M_samples=int(3e5),
+        M_samples=int(5e5),
         history_window=history_window,
         glm_basis=basis_fn,
         latent_basis=basis_fn_nu,
         fourier_basis=basis_fn_eta,
-        regularizer="Lasso",
+        # regularizer=GroupLasso(mask=mask),
+        regularizer="Ridge",
         regularizer_strength=reg_str,
+        # regularizer_strength_C=1,
         scan_size=scan_size,
-        solver_kwargs={"stepsize": stepsize, "tol": tol, "maxiter": maxiter, "atol_rop": 10, "accumulation_size": 40},
+        n_latent_windows=n_chunks,
+        solver_kwargs={"stepsize": stepsize, "tol": tol, "maxiter": maxiter, "atol_rop": 0.1, "accumulation_size": 20},
     )
+    t0 = perf_counter()
+    model_lat.init_and_run_solver(X, y, params_init_vi)
+    params = (model_lat.coef_, model_lat.intercept_, model_lat.loadings_,
+                  # model_lat.latents_)
+                  model_lat.post_mean_, model_lat.post_var_log_)
+    fit_time = perf_counter() - t0
+    print(f"fit in {model_lat.solver_state_.step} steps, loss {model_lat.solver_state_.f}, time {fit_time}")
+
+    sparsity = (params[0].reshape(ss, -1, ss).sum(1)==0).sum() / params[0].reshape(ss, -1, ss).sum(1).size
+    print(f"connx set to 0: {sparsity}")
+
+    weights, bias = params[0].reshape(ss, -1, ss), params[1]
+    filters_raw_lat = np.einsum("ikj,tk->ijt", weights, kernels)
+
+    fpr, tpr, roc_auc, pr, rec, pr_auc = compute_roc_curve(sampled_conn.reshape(ss ** 2, -1),
+                                                           filters_raw_lat.reshape(ss **2, -1))
+
+    print(f"ROC AUC: {roc_auc}, PR AUC: {pr_auc}")
+
+    return params, fpr, tpr, roc_auc, pr, rec, pr_auc
+
+
+def model_fit(X, y, ss, sampled_conn, reg_str,
+              maxiter=500, stepsize=0.5, tol=1e-5, scan_size=50):
+    mask = np.kron(np.eye(ss), np.ones(n_basis_funcs))
 
     t0 = perf_counter()
-    model_lat.init_and_run_solver(X_train, y_train, params_init_vi)
-    print(f"fit in {model_lat.solver_state_.step} steps, loss {model_lat.solver_state_.f}, time {perf_counter() - t0}")
-    fit_time = perf_counter() - t0
-    fit_params = (model_lat.coef_, model_lat.intercept_)
-
-    # params = params_init_vi
-    # state = model_lat.init_solver(X_train, y_train, params)
-    # loss = np.zeros(maxiter)
-    # prev_loss = jnp.inf
-    # for step in range(maxiter):
-    #     params, state = model_lat.update(params, state, X_train, y_train)
-    #     loss[step] = state.f
-    #     updates = state.f - prev_loss
-    #     terminate = jnp.abs(updates) / stepsize < tol
-    #     if terminate:
-    #         print(f"completed: step {step}, loss {loss[step]}")
-    #         break
-    #     prev_loss = state.f
-    #     if step % 10 == 0:
-    #         print(f"Step {step}: loss {state.f}")
-    #         weights, bias = model_lat.coef_.reshape(n_neurons,n_basis_funcs,n_neurons), model_lat.intercept_
-    #         filters_raw = np.einsum("ikj,tk->ijt", weights, kernels)
-    #         filters = phi(filters_raw + bias[None, :, None])
-    #         fpr, tpr, roc_auc, ap, _ = compute_roc_curve(true_conn.reshape(n_neurons**2,-1), filters_raw.reshape(n_neurons**2,-1))
-    #         print(f"roc auc: {roc_auc}")
-    # plt.plot(loss[loss!=0])
-    # plt.show()
-    # fit_time = perf_counter() - t0
-
-    # compute roc
-    weights, bias = model_lat.coef_.reshape(n_neurons, n_basis_funcs, n_neurons), model_lat.intercept_
-    filters_raw = np.einsum("ikj,tk->ijt", weights, kernels)
-    filters = phi(filters_raw + bias[None, :, None])
-
-    fpr, tpr, roc_auc, ap, pr_auc = compute_roc_curve(true_conn.reshape(n_neurons ** 2, -1),
-                                                 filters_raw.reshape(n_neurons ** 2, -1))
-
-    print(f"roc auc: {roc_auc}")
-
-    return fit_time, filters, model_lat.post_mean_, model_lat.loadings_, fpr, tpr, roc_auc, pr_auc
-
-
-def model_fit(X_train, y_train, true_conn, reg_str,
-              stepsize=0.1, maxiter=1000, tol=0.5,  scan_size=1, init_params=None):
-    n_neurons = true_conn.shape[0]
-
     obs_model_mc = MonteCarloApproximation(
         n_basis_funcs=n_basis_funcs,
         n_batches_scan=scan_size,
         history_window=history_window,
-        control_var=True,
-        int_function=int_fn,
-        M_samples=int(3e5),
+        # control_var=True,
+        # int_function=int_fn,
+        M_samples=int(5e5),
         eval_function=basis_fn,
     )
 
     model_mc = PopulationContinuousMC(
-        solver_name="ProxStochasticAdamRoP",
+        solver_name="StochasticAdamRoP",
         observation_model=obs_model_mc,
         recording_time=recording_time,
         inverse_link_function=phi,
         # regularizer=GroupLasso(mask=mask),
-        regularizer="Lasso",
-        regularizer_strength=reg_str,
+        regularizer="Ridge",
+        regularizer_strength=reg_str, #compute_reg_strength_gl(reg_str, mean_rates_ss, ss),
         random_key=jax.random.PRNGKey(0),
         solver_kwargs={"stepsize": stepsize, "tol": tol, "maxiter": maxiter,
-                       "atol_rop": 10, "accumulation_size": 40})
+                       "atol_rop": 0.1, "accumulation_size": 20})
 
-    t0 = perf_counter()
-    if init_params is None:
-        model_mc.fit(X_train, y_train)
-    else:
-        model_mc.fit(X_train, y_train, init_params=init_params)
-    print(f"fit in {model_mc.solver_state_.step} steps")
+    # jax.config.update("jax_log_compiles", True)
+    model_mc.fit(X, y)
     fit_time = perf_counter() - t0
-    fit_params = (model_mc.coef_, model_mc.intercept_)
+    print(f"fit in {model_mc.solver_state_.step} steps, loss {model_mc.solver_state_.f}, time {fit_time}")
 
-    # if init_params is None:
-    #     params = model_mc.initialize_params(X_train, y_train)
-    # else:
-    #     params = model_mc.initialize_params(X_train, y_train, init_params=init_params)
-    # state = model_mc.initialize_state(X_train, y_train, params)
-    # loss = np.zeros(maxiter)
-    # prev_loss = jnp.inf
-    # for step in range(maxiter):
-    #     params, state = model_mc.update(params, state, X_train, y_train)
-    #     # print(np.argwhere(np.isnan(params[0])))
-    #     loss[step] = state.f
-    #     updates = state.f - prev_loss
-    #     terminate = jnp.abs(updates) / stepsize < tol
-    #     if terminate:
-    #         print(f"completed: step {step}, loss {loss[step]}, time {perf_counter() - t0}")
-    #         break
-    #     prev_loss = state.f
-    #     if step % 10 == 0:
-    #         print(f"Step {step}: loss {state.f}")
-    #         weights, bias = model_mc.coef_.reshape(n_neurons,n_basis_funcs,n_neurons), model_mc.intercept_
-    #         filters_raw = np.einsum("ikj,tk->ijt", weights, kernels)
-    #         filters = phi(filters_raw + bias[None, :, None])
-    #         fpr, tpr, roc_auc, ap, _ = compute_roc_curve(true_conn.reshape(n_neurons**2,-1), filters_raw.reshape(n_neurons**2,-1))
-    #         print(f"roc auc: {roc_auc}")
-    # plt.plot(loss[loss!=0])
-    # plt.show()
-    # fit_time = perf_counter() - t0
-    # fit_params = (model_mc.coef_, model_mc.intercept_)
+    params = (model_mc.coef_, model_mc.intercept_)
 
-    # compute roc
-    weights, bias = model_mc.coef_.reshape(n_neurons, n_basis_funcs, n_neurons), model_mc.intercept_
+    # sparsity = (params[0].reshape(ss, -1, ss).sum(1)==0).sum() / params[0].reshape(ss, -1, ss).sum(1).size
+    # # sparsity = (params[0].ravel()==0).sum() / params[0].size
+    # print(f"connx set to 0: {sparsity}")
+
+    weights, bias = params[0].reshape(ss, -1, ss), params[1]
     filters_raw = np.einsum("ikj,tk->ijt", weights, kernels)
-    filters = phi(filters_raw + bias[None, :, None])
 
-    fpr, tpr, roc_auc, ap, pr_auc = compute_roc_curve(true_conn.reshape(n_neurons ** 2, -1),
-                                                 filters_raw.reshape(n_neurons ** 2, -1))
+    fpr, tpr, roc_auc, pr, rec, pr_auc = compute_roc_curve(sampled_conn.reshape(ss ** 2, -1),
+                                                           filters_raw.reshape(ss **2, -1))
 
-    print(f"roc auc: {roc_auc}")
+    print(f"ROC AUC: {roc_auc}, PR AUC: {pr_auc}")
 
-    return fit_time, filters, fpr, tpr, roc_auc, pr_auc
-
+    return params, fpr, tpr, roc_auc, pr, rec, pr_auc
 
 def create_ridge_schedule(n_range, sample_sizes,
                           lambda_min=0, lambda_max=75
                           ):
     lambdas = lambda_min + (lambda_max - lambda_min) * n_range / n_range.max()
 
-    return lambdas[sample_sizes - 1]
+    return lambdas[sample_sizes -1]
 
 
 def init_C(spikes, N, L, binsize=0.05):
@@ -290,146 +208,151 @@ def create_X(X, mapping):
     mask = local_ids >= 0
     return jnp.vstack((X[0, mask], local_ids[mask]))
 
-graph = nx.read_graphml('/mnt/home/amedvedeva/ceph/LIF_simulator/graph0_fast.graphml')
+graph = nx.read_graphml('/mnt/home/amedvedeva/ceph/LIF_simulator/graph1_500_neur.graphml')
 true_conn = nx.adjacency_matrix(graph).todense()
 true_conn = true_conn + np.eye(true_conn.shape[0])
-spikes = pickle.load(open('/mnt/home/amedvedeva/ceph/LIF_simulator/spikes1_1000_fast.pckl', 'rb'))
+spikes = pickle.load(open('/mnt/home/amedvedeva/ceph/LIF_simulator/spikes_500_neur_graph1_delay_3ms_600s.pckl', 'rb'))
 spikes_tsgroup = nap.TsGroup({n: np.array(spikes[n])/1000 for n in range(len(spikes))})
 
-n_neurons = 100
-sim_time = 500
-binsize = 0.0003
-history_window = 0.025
+n_neurons = 500
+sim_time = 600
+binsize = 0.0001
+
+history_window = 0.01
 window_size = int(history_window/binsize)
-n_basis_funcs = 5
 time = jnp.linspace(0,history_window,window_size)
-# phi = jnp.exp
-# phi_inverse = jnp.log
-phi = jax.nn.softplus
-phi_inverse = lambda x: jnp.log(jnp.exp(x) - 1)
 
-recording_time = nap.IntervalSet(2, 2+sim_time)
-n_bins = int(sim_time / binsize)
-tot_time = jnp.linspace(2, 2+sim_time, n_bins)
-
-# train_dur = 500
-# train_int = nap.IntervalSet(2, 2+train_dur)
-# test_int = nap.IntervalSet(2+train_dur, 2+sim_time)
-# recording_time_train = train_int
-# n_bins_train = int(train_dur / binsize)
-# tot_time_train = jnp.linspace(2, 2+train_dur, n_bins)
-
-
-basis_fn = GenLaguerreEval(history_window, n_basis_funcs)
-kernels = basis_fn(-time)
+n_basis_funcs = 5
 int_fn = GenLaguerreInt(history_window, n_basis_funcs)
+# basis_fn = GenLaguerreEval(history_window, n_basis_funcs)
+basis_fn = RaisedCosineLogEval(history_window, n_basis_funcs)
+kernels = basis_fn(-time)
+
+phi = jnp.exp
+phi_inverse = jnp.log
+# phi = jax.nn.softplus
+# phi_inverse = lambda x: jnp.log(jnp.exp(x) - 1)
+
+recording_time = spikes_tsgroup.time_support
+n_bins = int(sim_time / binsize)
+tot_time = jnp.linspace(recording_time.start[0], recording_time.end[-1], n_bins)
 
 L = 1  # latents
-P_base = 1000  # frequencies (sin and cos each)
+P_base = 80  # frequencies (sin and cos each)
 P = P_base * 2
 P_vals = jnp.repeat(jnp.arange(1, P_base + 1), 2)
 
-# eta is the sin/cos basis - in: (t,), out: (t, P)
-# nu is z^T eta(t) - in: ((L,P), t), out: (L,t)
-kappa = 10
+n_chunks = 600 # 1 seconds each
+lat_w_len = recording_time.tot_length() / n_chunks
+
+P_tot = P*n_chunks
+kappa = 200
 decay = jnp.exp(-P_vals / kappa)
 
-basis_fn_eta = lambda x: lglm.FourierEval(sim_time, P)(x) * decay
+basis_fn_eta = lambda x: lglm.FourierEval(lat_w_len, P)(x) * decay
 basis_fn_nu = lambda z, t: (basis_fn_eta(t)) @ z.T
 
-X_spikes, y_spikes = preprocess_spikes(spikes_tsgroup.restrict(recording_time), n_neurons)
+X_spikes, y_spikes = preprocess_spikes(spikes_tsgroup, np.arange(n_neurons))
 mean_rates = jnp.unique(y_spikes[1], return_counts=True)[1] / recording_time.tot_length()
 
 # set up subsampling
-n_range = np.arange(n_neurons)
-sample_sizes = np.linspace(5,100,6).astype(int)
-
-reg_str = create_ridge_schedule(n_range, sample_sizes,1,20)
+nE = 375
+E_range = np.arange(nE)
+I_range = np.arange(nE, n_neurons)
+sample_sizes_E = np.array([9, 60, 112, 165, 218, 270, 322, 375])
+sample_sizes_I = np.array([3, 20, 38, 55, 72, 90, 108, 125])
+sample_sizes = (sample_sizes_E + sample_sizes_I).astype(int)
 
 np.random.seed(seed)
 id_mapping = jnp.repeat(-1, n_neurons)
-sampled_ids = [jnp.sort(np.random.choice(n_range, ss, replace=False)) for ss in sample_sizes]
+sampled_ids_E =  [jnp.sort(np.random.choice(E_range, ss, replace=False)) for ss in sample_sizes_E]
+sampled_ids_I =  [jnp.sort(np.random.choice(I_range, ss, replace=False)) for ss in sample_sizes_I]
+sampled_ids = [jnp.concatenate([ss_E, ss_I]) for ss_E, ss_I in zip(sampled_ids_E, sampled_ids_I)]
 
 # WITHOUT LATENT
-stepsize = [0.75, 1.0, 1.0, 1.2, 1.2, 1.4]
-tol = [0.5, 1, 3, 5, 5, 5]
-scan_sizes = [1,1,1,2,2,2]
+stepsize = [0.03, 0.03, 0.03, 0.03, 0.03, 0.03, 0.03, 0.03]
+tol = [1e-6, 1e-6, 1e-6, 1e-6, 1e-6, 1e-5, 1e-5, 1e-5]
+scan_sizes = [1, 1, 1, 1, 1, 1, 1, 1]
+reg_str = [1, 0.1, 0.1, 0.09, 0.05, 0.05, 0.05, 0.05]
 
-roc_auc_ss = np.zeros(6)
-pr_auc_ss = np.zeros(6)
-fpr_ss = []
-tpr_ss = []
-filters_ss = []
+roc_auc_ss = np.zeros(8)
+pr_auc_ss = np.zeros(8)
+pr_ss = []
+rec_ss = []
+params_ss = []
 
 for i, ss in enumerate(sample_sizes):
     mapping = id_mapping.at[sampled_ids[i]].set(np.arange(ss))
-    X_train = create_X(X_spikes, mapping)
-    y_train = jnp.vstack((X_train, np.arange(X_train.shape[1])))
+    X_spikes_ss = create_X(X_spikes, mapping)
+    y_spikes_ss = jnp.vstack((X_spikes_ss, np.arange(X_spikes_ss.shape[1])))
+    mean_rates_ss = jnp.unique(y_spikes_ss[1], return_counts=True)[1] / recording_time.tot_length()
     sampled_conn = true_conn[np.ix_(sampled_ids[i], sampled_ids[i])]
-    fit_time, filters, fpr, tpr, roc_auc, pr_auc = model_fit(X_train, y_train, sampled_conn, reg_str[i],
-              stepsize=stepsize[i], maxiter=700, tol=tol[i], scan_size=scan_sizes[i], init_params=None)
-    filters_ss.append(filters)
-    fpr_ss.append(fpr)
-    tpr_ss.append(tpr)
+    params, fpr, tpr, roc_auc, pr, rec, pr_auc = model_fit(X_spikes_ss, y_spikes_ss, ss, sampled_conn,
+                                                           reg_str=reg_str[i], stepsize=0.03, scan_size=1,
+                                                           maxiter=400, tol=tol[i])
+
+    params_ss.append(params)
+    pr_ss.append(pr)
+    rec_ss.append(rec)
     roc_auc_ss[i] = roc_auc
     pr_auc_ss[i] = pr_auc
 
-    print(f"fit {i+1}/{sample_sizes.size}, {ss} neurons, auc {roc_auc}, time {fit_time}")
+    print(f"fit {i+1}/{sample_sizes.size}, {ss} neurons")
 
 
 # WITH LATENT
-reg_str = create_ridge_schedule(n_range, sample_sizes, 1, 20)
-stepsize = [0.01, 0.05, 0.05, 0.05, 0.01, 0.01]
-tol = [0.1, 1, 3, 5, 5, 5]
-scan_sizes = [1,1,2,2,2,5]
-
-roc_auc_ss_lat = np.zeros(6)
-pr_auc_ss_lat = np.zeros(6)
-latent_ss = np.zeros((6,L,P))
-loadings_ss = []
-fpr_ss_lat = []
-tpr_ss_lat = []
-filters_ss_lat = []
-
-for i, ss in enumerate(sample_sizes):
-    mapping = id_mapping.at[sampled_ids[i]].set(np.arange(ss))
-    X_train = create_X(X_spikes, mapping)
-    y_train = jnp.vstack((X_train, np.arange(X_train.shape[1])))
-    sampled_conn = true_conn[np.ix_(sampled_ids[i], sampled_ids[i])]
-
-    fit_time, filters, latent, loadings, fpr, tpr, roc_auc, pr_auc = model_fit_lat(
-        X_train, y_train, sampled_conn, reg_str[i], stepsize=stepsize[i],
-        maxiter=700, tol=tol[i], scan_size=scan_sizes[i], init_params=None
-    )
-    filters_ss_lat.append(filters)
-    fpr_ss_lat.append(fpr)
-    tpr_ss_lat.append(tpr)
-    loadings_ss.append(loadings)
-    roc_auc_ss_lat[i] = roc_auc
-    pr_auc_ss_lat[i] = pr_auc
-    latent_ss[i] = latent
-
-    print(f"fit {i + 1}/{sample_sizes.size}, {ss} neurons, auc {roc_auc}")
+# reg_str = []
+# stepsize = []
+# tol = []
+# scan_sizes = []
+#
+# roc_auc_ss_lat = np.zeros(8)
+# pr_auc_ss_lat = np.zeros(8)
+# latent_ss = np.zeros((8,L,P))
+# loadings_ss = []
+# fpr_ss_lat = []
+# tpr_ss_lat = []
+# filters_ss_lat = []
+#
+# for i, ss in enumerate(sample_sizes):
+#     mapping = id_mapping.at[sampled_ids[i]].set(np.arange(ss))
+#     X_train = create_X(X_spikes, mapping)
+#     y_train = jnp.vstack((X_train, np.arange(X_train.shape[1])))
+#     sampled_conn = true_conn[np.ix_(sampled_ids[i], sampled_ids[i])]
+#
+#     fit_time, filters, latent, loadings, fpr, tpr, roc_auc, pr_auc = model_fit_lat(
+#         X_train, y_train, sampled_conn, reg_str[i], stepsize=stepsize[i],
+#         maxiter=700, tol=tol[i], scan_size=scan_sizes[i], init_params=None
+#     )
+#     filters_ss_lat.append(filters)
+#     fpr_ss_lat.append(fpr)
+#     tpr_ss_lat.append(tpr)
+#     loadings_ss.append(loadings)
+#     roc_auc_ss_lat[i] = roc_auc
+#     pr_auc_ss_lat[i] = pr_auc
+#     latent_ss[i] = latent
+#
+#     print(f"fit {i + 1}/{sample_sizes.size}, {ss} neurons, auc {roc_auc}")
 
 results = {
-        "roc_auc_ss": roc_auc_ss, # array (6,)
-        "pr_auc_ss": pr_auc_ss, # array (6,)
-        "fpr_ss": fpr_ss, # list (6,) inhomogeneous
-        "tpr_ss": tpr_ss, # list (6,) inhomogeneous
-        "filters_ss": filters_ss, # list (6,) inhomogeneous
-        "roc_auc_ss_lat": roc_auc_ss_lat, # array (6,)
-        "pr_auc_ss_lat": pr_auc_ss_lat, # array (6,)
-        "fpr_ss_lat": fpr_ss_lat, # list (6,) inhomogeneous
-        "tpr_ss_lat": tpr_ss_lat, # list (6,) inhomogeneous
-        "filters_ss_lat": filters_ss_lat, # list (6,) inhomogeneous
-        "latent_ss": latent_ss, # array (6, 1, 2000)
-        "loadings_ss": loadings_ss, # list (6,) inhomogeneous
+        "roc_auc_ss": roc_auc_ss, # array (8,)
+        "pr_auc_ss": pr_auc_ss, # array (8,)
+        "pr_ss": pr_ss, # list (8,) inhomogeneous
+        "rec_ss": rec_ss, # list (8,) inhomogeneous
+        "params_ss": params_ss, # list (8,) inhomogeneous
+        # "roc_auc_ss_lat": roc_auc_ss_lat, # array (8,)
+        # "pr_auc_ss_lat": pr_auc_ss_lat, # array (8,)
+        # "fpr_ss_lat": fpr_ss_lat, # list (8,) inhomogeneous
+        # "tpr_ss_lat": tpr_ss_lat, # list (8,) inhomogeneous
+        # "filters_ss_lat": filters_ss_lat, # list (8,) inhomogeneous
+        # "latent_ss": latent_ss, # array (8, 1, P_tot)
+        # "loadings_ss": loadings_ss, # list (8,) inhomogeneous
         "seed": seed, # int
-        "sample_sizes": sample_sizes, # array (6,)
-        "samples_ids": sampled_ids, # list (6,) inhomogeneous
+        "sample_sizes": sample_sizes, # array (8,)
+        "samples_ids": sampled_ids, # list (8,) inhomogeneous
 }
 
-with open(f"/mnt/home/amedvedeva/ceph/100LIFn_subsampling_results_{seed}_k30.pkl", "wb") as f:
+with open(f"/mnt/home/amedvedeva/ceph/500LIFn_subsampling_results_{seed}_nolat.pkl", "wb") as f:
     pickle.dump(results, f)
 
 print("Script terminated.")
