@@ -5,9 +5,6 @@ import jax
 import numpy as np
 import jax.numpy as jnp
 
-from efgp_jax.efgp_jax.kernels import SE
-from efgp_jax.efgp_jax.basis_eval import make_basis, apply_basis_nufft
-
 from functools import partial
 from poisson_point_process import utils
 from poisson_point_process._regularizer_builder_PP import instantiate_regularizer
@@ -249,7 +246,9 @@ class JointLatentGLM:
 
         nll = mc_estimate - log_lam_y
 
-        return nll
+        n_spikes = y.shape[1]
+
+        return nll / n_spikes
 
     def compute_loss(self, params_with_key, X, y):
 
@@ -390,21 +389,47 @@ class JointLatentGLM:
 
         return self
 
-    def run_test_solver(self, X, y, init_params_lat):
+    def run_test_solver(self, X, y, params_m, init_params_lat, recording_time, reg_kwargs:Optional[dict] = None):
         self._check_is_fit()
 
-        params_m = (self.coef_, self.intercept_, self.loadings_)
+        self.recording_time = recording_time
+        self.max_window = None
+        self.T = None
+        self.M_grid = None
+        self._initialize_data_params(X, y)
+
         params_z_test = init_params_lat
 
         self._initialize_data_params(X, y)
         X, y = utils.adjust_indices_and_spike_times(X, self.history_window, self.max_window, y)
 
-        self.solver_test = OptimistixOptaxStochasticAdamRoP(
-            lambda p, X, y, pf: self.compute_loss_test(p, X, y, pf),
-            regularizer=instantiate_regularizer("UnRegularized"),
-            regularizer_strength=None,
-            **self.solver_kwargs,
-        )
+        if reg_kwargs is None:
+            reg_kwargs = {}
+
+        if isinstance(self.regularizer, str):
+            regularizer = instantiate_regularizer(name=self.regularizer, **reg_kwargs)
+        elif isinstance(self.regularizer, GroupLasso):
+            regularizer = self.regularizer
+        else:
+            raise TypeError(
+                "Regularizer must be either str or Regularizer instance"
+            )
+
+        if self.regularizer in ["Lasso", "GroupLasso"] or isinstance(self.regularizer, GroupLasso):
+            self.solver_test = OptimistixOptaxStochasticProximalAdamRoP(
+                lambda p, X, y, pf: self.compute_loss_test(p, X, y, pf),
+                regularizer=regularizer,
+                regularizer_strength=self.regularizer_strength,
+                **self.solver_kwargs,
+            )
+
+        else:
+            self.solver_test = OptimistixOptaxStochasticAdamRoP(
+                lambda p, X, y, pf: self.compute_loss_test(p, X, y, pf),
+                regularizer=regularizer,
+                regularizer_strength=self.regularizer_strength,
+                **self.solver_kwargs,
+            )
 
         params_z_test = self._params_add_key(params_z_test)
 
@@ -450,8 +475,8 @@ class JointLatentGLM:
         n_target = w.shape[-1]
         X = utils.adjust_indices_and_spike_times(X, self.history_window, self.max_window)
 
-        bin_times = jnp.linspace(start + bin_size, end, int(duration / bin_size)) - bin_size / 2
-        bin_idx = jnp.searchsorted(X[0], bin_times, "right")
+        bin_times = (jnp.linspace(start + bin_size, end, int(duration / bin_size)) - bin_size / 2).squeeze()
+        bin_idx = jnp.searchsorted(X[0], bin_times, "right").squeeze()
         time_series = self.add_latent_chunking(jnp.vstack((bin_times, bin_idx)))
         bin_array, _, _ = utils.reshape_input_for_scan(time_series, scan_size)
         _, out = scan_vmap(bin_array)
@@ -701,7 +726,7 @@ class ELBOLatentGLM(JointLatentGLM):
 
     def compute_MC_est(self, X, y, M, params):
         w, b, C, z, log_sigma = params
-        w = w.reshape(w.shape[1], -1, w.shape[1])
+        w = w.reshape(-1, self.n_basis_funcs, w.shape[1])
         z = z.reshape(z.shape[0], self.n_latent_windows, -1)
         log_sigma = log_sigma.reshape( log_sigma.shape[0], self.n_latent_windows, -1)
 
@@ -766,4 +791,19 @@ class ELBOLatentGLM(JointLatentGLM):
 
         kl_divergence = self.compute_KL_divergence(params[3], params[4])
 
-        return -(log_lam_y - mc_estimate - kl_divergence)
+        nll = -(log_lam_y - mc_estimate - kl_divergence)
+        n_spikes = y.shape[1]
+
+        return nll / n_spikes
+
+    def log_likelihood(self, X, y, params, random_key):
+
+        log_lam_y = self.compute_summed_ll(X, y, params=params[:4])
+
+        mc_samples = self.draw_mc_sample(X, self.M_samples, random_key)
+        mc_estimate = self.compute_MC_est(X, mc_samples, self.M_samples, params=params)
+
+        ll = log_lam_y - mc_estimate
+        n_spikes = y.shape[1]
+
+        return ll / n_spikes
